@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState } from 'react'
+import { useRef, useCallback, useState, useEffect } from 'react'
 import { usePlanner } from '../state'
 import { exportToPNG } from '../canvas'
 import { clearAutosave, useJarImport } from '../hooks'
@@ -12,12 +12,60 @@ import {
   deserializeHullTiles,
   deserializeUserLayers,
   deserializeUserGroups,
+  DEFAULT_PROJECT_NAME,
+  buildProjectFilename,
 } from '@/lib/serialization'
+import {
+  chooseExportDirectory,
+  dataURLToBlob,
+  isExportDirectorySupported,
+  loadExportDirectory,
+  writeExportFile,
+  type ExportDirectoryHandle,
+} from '@/lib/exportDestination'
 import { clearJarCatalogCache } from '@/data/jarCatalog'
 import { capture } from '@/lib/analytics'
 import { JarImportDialog } from './JarImportDialog'
 import { ConfirmDialog } from './ConfirmDialog'
 import styles from './ActionBar.module.css'
+
+const PROJECT_METADATA_STORAGE_KEY = 'space-haven-planner-project-metadata'
+
+interface ProjectMetadataState {
+  projectName: string
+  revision: number
+}
+
+function loadProjectMetadata(): ProjectMetadataState {
+  try {
+    const stored = localStorage.getItem(PROJECT_METADATA_STORAGE_KEY)
+    if (stored) {
+      const parsed = JSON.parse(stored) as Partial<ProjectMetadataState>
+      return {
+        projectName:
+          typeof parsed.projectName === 'string' && parsed.projectName.trim()
+            ? parsed.projectName
+            : DEFAULT_PROJECT_NAME,
+        revision:
+          typeof parsed.revision === 'number' && Number.isFinite(parsed.revision)
+            ? Math.max(0, Math.floor(parsed.revision))
+            : 0,
+      }
+    }
+  } catch {
+    // Ignore invalid local metadata and fall back to defaults.
+  }
+
+  return { projectName: DEFAULT_PROJECT_NAME, revision: 0 }
+}
+
+function saveProjectMetadata(metadata: ProjectMetadataState): void {
+  try {
+    localStorage.setItem(PROJECT_METADATA_STORAGE_KEY, JSON.stringify(metadata))
+  } catch {
+    // Ignore storage errors; explicit JSON saves still contain the metadata.
+  }
+}
 
 export function ActionBar() {
   const { state, dispatch } = usePlanner()
@@ -28,11 +76,86 @@ export function ActionBar() {
     onFileInputChange: onJarInputChange,
   } = useJarImport(dispatch)
   const [isJarDialogOpen, setIsJarDialogOpen] = useState(false)
+  const [projectMetadata, setProjectMetadata] = useState<ProjectMetadataState>(loadProjectMetadata)
+  const [exportDirectory, setExportDirectory] = useState<ExportDirectoryHandle | null>(null)
   const [confirmKind, setConfirmKind] = useState<
     null | 'clear_all' | 'new_project' | 'reset_catalog'
   >(null)
+  const exportDirectorySupported = isExportDirectorySupported()
 
-  const handleSave = useCallback(() => {
+  useEffect(() => {
+    saveProjectMetadata(projectMetadata)
+  }, [projectMetadata])
+
+  useEffect(() => {
+    let cancelled = false
+
+    void loadExportDirectory().then((handle) => {
+      if (!cancelled) {
+        setExportDirectory(handle)
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const resetProjectMetadata = useCallback(() => {
+    setProjectMetadata({ projectName: DEFAULT_PROJECT_NAME, revision: 0 })
+  }, [])
+
+  const handleProjectNameChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const projectName = e.target.value
+    setProjectMetadata((prev) => ({
+      projectName,
+      revision: projectName === prev.projectName ? prev.revision : 0,
+    }))
+  }, [])
+
+  const handleProjectNameBlur = useCallback(() => {
+    setProjectMetadata((prev) => ({
+      ...prev,
+      projectName: prev.projectName.trim() || DEFAULT_PROJECT_NAME,
+    }))
+  }, [])
+
+  const saveBlobToExportDirectory = useCallback(
+    async (filename: string, blob: Blob): Promise<boolean> => {
+      if (!exportDirectory) return false
+
+      try {
+        const written = await writeExportFile(exportDirectory, filename, blob)
+        if (!written) {
+          alert('Export folder permission was not granted. The file will be downloaded instead.')
+        }
+        return written
+      } catch (err) {
+        console.error('Failed to write to export folder:', err)
+        alert('Could not write to the selected export folder. The file will be downloaded instead.')
+        return false
+      }
+    },
+    [exportDirectory]
+  )
+
+  const handleChooseExportDirectory = useCallback(async () => {
+    try {
+      const handle = await chooseExportDirectory()
+      if (!handle) return
+
+      setExportDirectory(handle)
+      capture('export_folder_selected')
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+
+      console.error('Failed to select export folder:', err)
+      alert('Failed to select export folder')
+    }
+  }, [])
+
+  const handleSave = useCallback(async () => {
+    const nextRevision = projectMetadata.revision + 1
     const project = createProjectFile(
       state.gridSize,
       state.presetLabel,
@@ -40,15 +163,32 @@ export function ActionBar() {
       state.hullTiles,
       state.userLayers,
       state.userGroups,
-      state.activeLayerId
+      state.activeLayerId,
+      {
+        projectName: projectMetadata.projectName,
+        revision: nextRevision,
+      }
     )
-    downloadProjectJSON(project)
+    const filename = buildProjectFilename(project)
+    const json = JSON.stringify(project, null, 2)
+    const blob = new Blob([json], { type: 'application/json' })
+    const savedToFolder = await saveBlobToExportDirectory(filename, blob)
+
+    if (!savedToFolder) {
+      downloadProjectJSON(project, filename)
+    }
+
+    setProjectMetadata({ projectName: project.projectName, revision: project.revision })
     capture('project_save_json', {
       structures_count: state.structures.length,
       hull_tiles_count: state.hullTiles.size,
       preset: state.presetLabel,
+      revision: project.revision,
+      destination: savedToFolder ? 'folder' : 'download',
     })
   }, [
+    projectMetadata,
+    saveBlobToExportDirectory,
     state.gridSize,
     state.presetLabel,
     state.structures,
@@ -94,10 +234,17 @@ export function ActionBar() {
           activeLayerId: project.activeLayerId,
         })
 
+        // v5+ files carry their own name/revision. Older files parse to safe defaults.
+        setProjectMetadata({
+          projectName: project.projectName,
+          revision: project.revision,
+        })
+
         capture('project_load_success', {
           structures_count: structures.length,
           hull_tiles_count: hullTiles.length,
           preset: project.preset,
+          revision: project.revision,
         })
       } catch (err) {
         console.error('Failed to load project:', err)
@@ -111,7 +258,7 @@ export function ActionBar() {
     [dispatch]
   )
 
-  const handleExportPNG = useCallback(() => {
+  const handleExportPNG = useCallback(async () => {
     try {
       const dataURL = exportToPNG(
         state.gridSize,
@@ -121,11 +268,21 @@ export function ActionBar() {
         { userLayers: state.userLayers, userGroups: state.userGroups },
         EXPORT_SCALE
       )
-      downloadDataURL(dataURL, 'spacehaven-ship.png')
+      const pngFilename = buildProjectFilename(projectMetadata).replace(/\.json$/, '.png')
+      const savedToFolder = exportDirectory
+        ? await saveBlobToExportDirectory(pngFilename, dataURLToBlob(dataURL))
+        : false
+
+      if (!savedToFolder) {
+        downloadDataURL(dataURL, pngFilename)
+      }
+
       capture('export_png_success', {
         structures_count: state.structures.length,
         hull_tiles_count: state.hullTiles.size,
         preset: state.presetLabel,
+        revision: projectMetadata.revision,
+        destination: savedToFolder ? 'folder' : 'download',
       })
     } catch (err) {
       console.error('Failed to export PNG:', err)
@@ -133,6 +290,9 @@ export function ActionBar() {
       capture('export_png_error')
     }
   }, [
+    exportDirectory,
+    projectMetadata,
+    saveBlobToExportDirectory,
     state.gridSize,
     state.structures,
     state.hullTiles,
@@ -147,23 +307,24 @@ export function ActionBar() {
     if (!hasAnything) return
 
     setConfirmKind('clear_all')
-  }, [state.structures.length, state.hullTiles.size, dispatch])
+  }, [state.structures.length, state.hullTiles.size])
 
   const handleNewProject = useCallback(() => {
     const hasAnything = state.structures.length > 0 || state.hullTiles.size > 0
     if (!hasAnything) {
       dispatch({ type: 'NEW_PROJECT' })
       clearAutosave()
+      resetProjectMetadata()
       capture('project_new')
       return
     }
 
     setConfirmKind('new_project')
-  }, [state.structures.length, state.hullTiles.size, dispatch])
+  }, [state.structures.length, state.hullTiles.size, dispatch, resetProjectMetadata])
 
   const handleResetCatalog = useCallback(() => {
     setConfirmKind('reset_catalog')
-  }, [dispatch])
+  }, [])
 
   const handleCloseConfirm = useCallback(() => {
     setConfirmKind(null)
@@ -179,6 +340,7 @@ export function ActionBar() {
     if (confirmKind === 'new_project') {
       dispatch({ type: 'NEW_PROJECT' })
       clearAutosave()
+      resetProjectMetadata()
       capture('project_new')
       return
     }
@@ -188,7 +350,7 @@ export function ActionBar() {
       dispatch({ type: 'RESET_TO_BUILTIN_CATALOG' })
       capture('catalog_reset')
     }
-  }, [confirmKind, dispatch])
+  }, [confirmKind, dispatch, resetProjectMetadata])
 
   const confirmTitle =
     confirmKind === 'clear_all'
@@ -247,6 +409,25 @@ export function ActionBar() {
         style={{ display: 'none' }}
       />
 
+      <div className={styles.projectMeta}>
+        <label className={styles.projectLabel} htmlFor="project-name">
+          Plan:
+        </label>
+        <input
+          id="project-name"
+          className={styles.projectNameInput}
+          type="text"
+          value={projectMetadata.projectName}
+          onChange={handleProjectNameChange}
+          onBlur={handleProjectNameBlur}
+          aria-label="Project name"
+          title="Saved JSON files use this name plus an incrementing revision"
+        />
+        <span className={styles.revisionLabel} title="Last saved revision">
+          v{String(projectMetadata.revision).padStart(3, '0')}
+        </span>
+      </div>
+
       <div className={styles.group}>
         <button className={styles.button} onClick={handleNewProject}>
           📄 New
@@ -263,6 +444,31 @@ export function ActionBar() {
         <button className={styles.button} onClick={handleExportPNG}>
           🖼️ Export PNG
         </button>
+      </div>
+
+      <div className={styles.group}>
+        <button
+          className={styles.button}
+          onClick={handleChooseExportDirectory}
+          disabled={!exportDirectorySupported}
+          title={
+            exportDirectorySupported
+              ? 'Choose a local folder for JSON and PNG exports'
+              : 'Folder export is not supported by this browser; files will use Downloads'
+          }
+        >
+          📁 {exportDirectory ? 'Change Export Folder' : 'Choose Export Folder'}
+        </button>
+        <span
+          className={styles.projectLabel}
+          title={
+            exportDirectory
+              ? 'Exports are written directly to this authorized folder'
+              : 'Exports use the browser Downloads folder'
+          }
+        >
+          {exportDirectory?.name ?? 'Downloads'}
+        </span>
       </div>
 
       <div className={styles.group}>
